@@ -53,7 +53,7 @@ class PublisherFrame(wx.Frame):
         sizer.Add(wx.StaticLine(panel), pos=(1, 0), span=(1, 3), flag=wx.EXPAND | wx.TOP | wx.BOTTOM, border=5)
 
         self.x_ctrl = self.create_input(panel, sizer, "X:", "0.50", 2)
-        self.y_ctrl = self.create_input(panel, sizer, "Y:", "0.00", 3)
+        self.y_ctrl = self.create_input(panel, sizer, "Y:", "0.40", 3)
         self.z_ctrl = self.create_input(panel, sizer, "Z:", "0.30", 4)
         
         # Orientation Inputs (Using common default for pointing straight forward/down)
