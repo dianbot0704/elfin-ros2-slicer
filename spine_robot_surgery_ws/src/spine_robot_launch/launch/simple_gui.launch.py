@@ -9,7 +9,7 @@ from launch_ros.actions import Node
 def generate_launch_description():
     spine_robot_dir = get_package_share_directory('spine_robot_launch')
     elfin10_l_ros2_moveit2_dir = get_package_share_directory('elfin10_l_ros2_moveit2')
-    elfin_slicer_bridge_dir = get_package_share_directory('elfin_slicer_bridge')
+    elfin_planner_dir = get_package_share_directory('elfin_planner')
 
     return LaunchDescription([
         IncludeLaunchDescription(
@@ -24,7 +24,7 @@ def generate_launch_description():
         ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
-                os.path.join(elfin_slicer_bridge_dir, 'launch', 'simple_gui.launch.py')
+                os.path.join(elfin_planner_dir, 'launch', 'simple_gui.launch.py')
             )
         ),
     ])

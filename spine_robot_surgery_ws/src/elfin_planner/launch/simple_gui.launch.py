@@ -7,12 +7,12 @@ from launch_ros.actions import Node
 def generate_launch_description():
     # Get the path to the YAML parameter file
     config = os.path.join(
-        get_package_share_directory('elfin_slicer_bridge'),
+        get_package_share_directory('elfin_planner'),
     )
 
     return LaunchDescription([
         Node(
-            package='elfin_slicer_bridge',
+            package='elfin_planner',
             executable='simple_gui.py',
             name='simple_gui',
             output='screen',
