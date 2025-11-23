@@ -5,6 +5,8 @@ import wx
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped
+from tf2_ros import Buffer, TransformListener
+import tf2_geometry_msgs
 import threading
 import sys
 
@@ -13,26 +15,40 @@ class CartesianPublisherNode(Node):
     def __init__(self):
         super().__init__('cartesian_goal_publisher')
         self.publisher_= self.create_publisher(PoseStamped,'/cart_goal', 10)
+        self.tf_buffer_ = Buffer()
+        self.tf_listener_ = TransformListener(self.tf_buffer_, self)
         self.get_logger().info('ROS2 node started, ready to publish to /cart_goal')
 
     def publish_goal(self, x, y, z, qx, qy, qz, qw):
-        goal_msg = PoseStamped()
-        goal_msg.header.frame_id = 'elfin_base_link'
-        goal_msg.header.stamp = self.get_clock().now().to_msg()
+        goal = PoseStamped()
+        goal.header.frame_id = 'world'
+        goal.header.stamp = self.get_clock().now().to_msg()
 
         # Position
-        goal_msg.pose.position.x = x
-        goal_msg.pose.position.y = y
-        goal_msg.pose.position.z = z
+        goal.pose.position.x = x
+        goal.pose.position.y = y
+        goal.pose.position.z = z
 
         # Orientation
-        goal_msg.pose.orientation.x = qx
-        goal_msg.pose.orientation.y = qy
-        goal_msg.pose.orientation.z = qz
-        goal_msg.pose.orientation.w = qw
-        
-        self.publisher_.publish(goal_msg)
-        self.get_logger().info(f"Published goal: x={x:.2f}, y={y:.2f}, z={z:.2f}")
+        goal.pose.orientation.x = qx
+        goal.pose.orientation.y = qy
+        goal.pose.orientation.z = qz
+        goal.pose.orientation.w = qw
+
+        target_frame = 'elfin_base_link'
+        try:
+            transformed_goal = self.tf_buffer_.transform(
+                goal,
+                target_frame,
+                timeout=rclpy.duration.Duration(seconds=1.0) # Add a timeout for safety
+            )
+            
+            # 3. PUBLISH
+            self.publisher_.publish(transformed_goal)
+            self.get_logger().info(f"Published goal: x={transformed_goal.pose.position.x:.2f}, y={transformed_goal.pose.position.y:.2f}, z={transformed_goal.pose.position.z:.2f} (in {target_frame})")
+
+        except Exception as ex:
+            self.get_logger().error(f"Failed to transform pose to '{target_frame}': {ex}")
 
 # GUI Application
 class PublisherFrame(wx.Frame):
