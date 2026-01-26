@@ -30,6 +30,7 @@ ament_python_install_package(${PROJECT_NAME})
 install(PROGRAMS
   scripts/cart_goal_publisher.py
   scripts/simple_gui.py
+  scripts/elfin_gui.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
