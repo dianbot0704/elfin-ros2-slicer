@@ -519,7 +519,11 @@ class MainWindow(QMainWindow):
     @Slot(str, str, float)
     def update_joy_meta(self, mode, frame, scale):
         self.lbl_joy_mode.setText(f"Mode: {mode}")
-        self.lbl_joy_frame.setText(f"Frame: {frame}")
+        if frame == "elfin_base_link":
+            frame_text = "Base"
+        elif frame == "elfin_end_link":
+            frame_text = "Tool"
+        self.lbl_joy_frame.setText(f"Frame: {frame_text}")
         self.joy_scale_bar.setValue(int(scale * 100))
 
     @Slot()
