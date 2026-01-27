@@ -62,7 +62,7 @@ class RosWorker(QThread):
     servo_status_signal = Signal(int)
     joy_signal = Signal(list, list)
     joy_meta_signal = Signal(str, str, float)
-    tracking_error_signal = Signal(float)
+    tracking_error_signal = Signal(float, float, float, float)
 
     def __init__(self):
         super().__init__()
@@ -85,7 +85,9 @@ class RosWorker(QThread):
         self.prev_btn_start = 0
         self.prev_btn_select = 0
 
-        # Tracking Data
+        # Tracking Parameters
+        self.track_Kp = 10.0
+        self.track_max_vel = 0.4
         self.latest_target_pose = None
 
     def run(self):
@@ -276,20 +278,17 @@ class RosWorker(QThread):
             err_z = target_in_base.pose.position.z - ee_tf.transform.translation.z
             
             linear_error = math.sqrt(err_x**2 + err_y**2 + err_z**2)
-            self.tracking_error_signal.emit(linear_error * 1000.0) # mm
+            self.tracking_error_signal.emit(linear_error * 1000.0, err_x * 1000.0, err_y * 1000.0, err_z * 1000.0) # mm
 
             # 4. Proportional Control
-            Kp = 7.0
-            max_vel = 1.0
-
-            vx = err_x * Kp
-            vy = err_y * Kp
-            vz = err_z * Kp
+            vx = err_x * self.track_Kp
+            vy = err_y * self.track_Kp
+            vz = err_z * self.track_Kp
 
             # Clamp velocities
             v_mag = math.sqrt(vx**2 + vy**2 + vz**2)
-            if v_mag > max_vel:
-                scale = max_vel / v_mag
+            if v_mag > self.track_max_vel:
+                scale = self.track_max_vel / v_mag
                 vx *= scale; vy *= scale; vz *= scale
 
             # 5. Publish Twist
@@ -420,6 +419,12 @@ class MainWindow(QMainWindow):
         self.joy_watchdog.setInterval(1000)
         self.joy_watchdog.timeout.connect(self.on_joy_disconnect)
 
+        # Tracking UI Refs
+        self.lbl_track_status = None
+        self.bar_track_total = None
+        self.bar_err_x = None
+        self.bar_err_y = None
+        self.bar_err_z = None
         self.lbl_track_error = None
         
         self.setup_ui()
@@ -643,25 +648,55 @@ class MainWindow(QMainWindow):
     # --- POSE TRACKING TAB ---
     def create_tracking_tab(self):
         w = QWidget(); l = QVBoxLayout(w)
-        l.addWidget(QLabel("<h2>Visual Servoing / Point Tracking</h2>"))
-        l.addWidget(QLabel("Tracks <b>/target_pose</b> streamed from Slicer via IGTL."))
-        l.addSpacing(20)
 
-        # Status
-        status_box = QHBoxLayout()
-        status_box.addWidget(QLabel("Tracking Error:"))
-        self.lbl_track_error = QLabel("0.0 mm")
-        self.lbl_track_error.setStyleSheet("font-size: 24px; font-weight: bold; color: red;")
-        status_box.addWidget(self.lbl_track_error)
-        l.addLayout(status_box)
+        # Header
+        header = QLabel("Visual Servoing Dashboard"); header.setAlignment(Qt.AlignCenter)
+        header.setStyleSheet("font-size: 18px; font-weight: bold; margin-bottom: 10px;")
+        l.addWidget(header)
+
+        # Main Status Indicator
+        self.lbl_track_status = QLabel("WAITING FOR TARGET")
+        self.lbl_track_status.setAlignment(Qt.AlignCenter)
+        self.lbl_track_status.setStyleSheet("background-color: gray; color: white; font-weight: bold; font-size: 20px; padding: 15px; border-radius: 5px;")
+        l.addWidget(self.lbl_track_status)
+
+        # Detailed Error Bars (Grouped)
+        g_err = QGroupBox("Positional Error (mm)"); l_err = QGridLayout()
+
+        # Total Error
+        self.bar_track_total = QProgressBar()
+        self.bar_track_total.setRange(0, 500); self.bar_track_total.setFormat("Total: %v mm")
+        self.bar_track_total.setStyleSheet("QProgressBar::chunk { background-color: #ff5555; } height: 25px;")
+        l_err.addWidget(QLabel("Distance:"), 0, 0); l_err.addWidget(self.bar_track_total, 0, 1)
+
+        # XYZ Components (Centered at 0)
+        self.bar_err_x = self.create_centered_bar("X"); self.bar_err_y = self.create_centered_bar("Y"); self.bar_err_z = self.create_centered_bar("Z")
+        l_err.addWidget(QLabel("X Axis:"), 1, 0); l_err.addWidget(self.bar_err_x, 1, 1)
+        l_err.addWidget(QLabel("Y Axis:"), 2, 0); l_err.addWidget(self.bar_err_y, 2, 1)
+        l_err.addWidget(QLabel("Z Axis:"), 3, 0); l_err.addWidget(self.bar_err_z, 3, 1)
         
-        # Indicator Bar
-        self.bar_track_error = QProgressBar()
-        self.bar_track_error.setRange(0, 500) # 0 to 50cm range
-        self.bar_track_error.setTextVisible(False)
-        self.bar_track_error.setStyleSheet("QProgressBar::chunk { background-color: #ff5555; }")
-        l.addWidget(self.bar_track_error)
+        g_err.setLayout(l_err); l.addWidget(g_err)
 
+        # Tuning Controls
+        g_tune = QGroupBox("Live Tuning"); l_tune = QHBoxLayout()
+        
+        # Gain Slider
+        l_tune.addWidget(QLabel("Gain (Kp):"))
+        s_kp = QSlider(Qt.Horizontal); s_kp.setRange(1, 100); s_kp.setValue(20) # 0.1 to 10.0
+        lbl_kp = QLabel("2.0"); lbl_kp.setFixedWidth(30)
+        s_kp.valueChanged.connect(lambda v: self.update_tuning(v, s_vel.value(), lbl_kp, lbl_vel))
+        l_tune.addWidget(s_kp); l_tune.addWidget(lbl_kp)
+        
+        l_tune.addSpacing(20)
+
+        # Max Vel Slider
+        l_tune.addWidget(QLabel("Max Vel (m/s):"))
+        s_vel = QSlider(Qt.Horizontal); s_vel.setRange(1, 100); s_vel.setValue(40) # 0.01 to 1.0
+        lbl_vel = QLabel("0.4"); lbl_vel.setFixedWidth(30)
+        s_vel.valueChanged.connect(lambda v: self.update_tuning(s_kp.value(), v, lbl_kp, lbl_vel))
+        l_tune.addWidget(s_vel); l_tune.addWidget(lbl_vel)
+
+        g_tune.setLayout(l_tune); l.addWidget(g_tune)
         l.addStretch()
         return w
     
@@ -738,6 +773,20 @@ class MainWindow(QMainWindow):
             if s.value() != value:
                 s.blockSignals(True); s.setValue(value); s.blockSignals(False)
         self.worker.publish_velocity_scale(value)
+
+    # Center Bar
+    def create_centered_bar(self, label):
+        b = QProgressBar(); b.setRange(0, 200); b.setValue(100); b.setFormat(f"{label}: %v mm")
+        # Visual trick: 100 is "0 error". <100 is neg, >100 is pos. We will handle logic in update.
+        b.setTextVisible(True)
+        return b
+
+    def update_tuning(self, val_kp, val_vel, lbl_kp, lbl_vel):
+        kp = val_kp / 10.0
+        vel = val_vel / 100.0
+        lbl_kp.setText(str(kp)); lbl_vel.setText(str(vel))
+        self.worker.track_Kp = kp
+        self.worker.track_max_vel = vel
 
     # --- ACTIONS ---
     def start_jog(self, jtype, axis, direction):
@@ -888,21 +937,36 @@ class MainWindow(QMainWindow):
         self.ui_joy_L_x.setValue(0); self.ui_joy_L_y.setValue(0)
         self.ui_joy_R_x.setValue(0); self.ui_joy_R_y.setValue(0)
 
-    @Slot(float)
-    def update_tracking_error(self, err_mm):
-        self.lbl_track_error.setText(f"{err_mm:.1f} mm")
-        self.bar_track_error.setValue(int(err_mm))
-        
-        # Color coding logic
-        if err_mm < 5.0:
-            self.lbl_track_error.setStyleSheet("font-size: 24px; font-weight: bold; color: green;")
-            self.bar_track_error.setStyleSheet("QProgressBar::chunk { background-color: #55ff55; }")
-        elif err_mm < 50.0:
-            self.lbl_track_error.setStyleSheet("font-size: 24px; font-weight: bold; color: orange;")
-            self.bar_track_error.setStyleSheet("QProgressBar::chunk { background-color: #ffaa00; }")
+    @Slot(float, float, float, float)
+    def update_tracking_error(self, total, x, y, z):
+        # Update Total
+        self.bar_track_total.setValue(int(total))
+        self.bar_track_total.setFormat(f"Total: {total:.1f} mm")
+
+        # Status Logic
+        if total < 2.0:
+            self.lbl_track_status.setText("LOCKED"); self.lbl_track_status.setStyleSheet("background-color: #00AA00; color: white; font-weight: bold; font-size: 20px; padding: 15px; border-radius: 5px;")
+            self.bar_track_total.setStyleSheet("QProgressBar::chunk { background-color: #00AA00; }")
+        elif total < 50.0:
+            self.lbl_track_status.setText("TRACKING..."); self.lbl_track_status.setStyleSheet("background-color: #FFAA00; color: black; font-weight: bold; font-size: 20px; padding: 15px; border-radius: 5px;")
+            self.bar_track_total.setStyleSheet("QProgressBar::chunk { background-color: #FFAA00; }")
         else:
-            self.lbl_track_error.setStyleSheet("font-size: 24px; font-weight: bold; color: red;")
-            self.bar_track_error.setStyleSheet("QProgressBar::chunk { background-color: #ff5555; }")
+            self.lbl_track_status.setText("ACQUIRING / FAR"); self.lbl_track_status.setStyleSheet("background-color: #FF4444; color: white; font-weight: bold; font-size: 20px; padding: 15px; border-radius: 5px;")
+            self.bar_track_total.setStyleSheet("QProgressBar::chunk { background-color: #FF4444; }")
+
+        # Update XYZ (Shifted by 100 for centering display)
+        # Range is 0-200. 100 is 0. 
+        # Clamp visual range to +/- 100mm
+        def set_center_bar(bar, val):
+            clamped = max(-100, min(100, val))
+            bar.setValue(int(clamped + 100))
+            bar.setFormat(f"{val:.1f} mm")
+            # Dynamic Color? Maybe too distracting. Keep standard blue/green.
+        
+        set_center_bar(self.bar_err_x, x)
+        set_center_bar(self.bar_err_y, y)
+        set_center_bar(self.bar_err_z, z)
+        
     def closeEvent(self, event):
         self.worker.quit(); event.accept()
 
