@@ -11,6 +11,7 @@ from sensor_msgs.msg import JointState, Joy
 from control_msgs.msg import JointJog
 from std_msgs.msg import Bool, Float32, Int8
 from std_srvs.srv import SetBool, Trigger
+import tf2_geometry_msgs
 from tf2_ros import Buffer, TransformListener, StaticTransformBroadcaster
 
 # PySide6 Imports
@@ -61,6 +62,7 @@ class RosWorker(QThread):
     servo_status_signal = Signal(int)
     joy_signal = Signal(list, list)
     joy_meta_signal = Signal(str, str, float)
+    tracking_error_signal = Signal(float)
 
     def __init__(self):
         super().__init__()
@@ -69,10 +71,11 @@ class RosWorker(QThread):
         self.base_frame = 'elfin_base_link'
         self.ee_frame = 'elfin_end_link'
         self.current_ee_display_frame = self.base_frame
-
         self.frame_teleop = self.base_frame
 
-        self.joystick_enabled = False # Safety flag
+        # State Flags
+        self.joystick_enabled = False
+        self.tracking_enabled = False
         self.cart_teleop_joy = True
         self.joy_scale = 0.4
 
@@ -81,6 +84,9 @@ class RosWorker(QThread):
         self.prev_btn_lb = 0
         self.prev_btn_start = 0
         self.prev_btn_select = 0
+
+        # Tracking Data
+        self.latest_target_pose = None
 
     def run(self):
         rclpy.init(args=sys.argv)
@@ -110,11 +116,16 @@ class RosWorker(QThread):
         self.node.create_subscription(JointState, '/joint_states', self.cb_joint_states, 10)
         self.node.create_subscription(Int8, '/servo_node/status', self.cb_servo_status, 10)
         self.node.create_subscription(Joy, '/joy', self.cb_joy, 10)
+        self.node.create_subscription(PoseStamped, '/target_pose', self.cb_target_pose, 10)
 
+        # TF
         self.tf_buffer_ = Buffer()
         self.tf_listener_ = TransformListener(self.tf_buffer_, self.node)
         self.tf_static_broadcaster_ = StaticTransformBroadcaster(self.node)
+
+        # Timers
         self.node.create_timer(0.2, self.periodic_tf_lookup)
+        self.node.create_timer(0.02, self.tracking_loop)
 
         rclpy.spin(self.node)
         self.node.destroy_node()
@@ -124,6 +135,9 @@ class RosWorker(QThread):
     def cb_enable(self, msg): self.servo_state_signal.emit(msg.data)
     def cb_fault(self, msg): self.fault_state_signal.emit(msg.data)
     def cb_servo_status(self, msg): self.servo_status_signal.emit(msg.data)
+
+    def cb_target_pose(self, msg):
+        self.latest_target_pose = msg
 
     def cb_joy(self, msg):
         self.joy_signal.emit(list(msg.axes), list(msg.buttons))
@@ -193,7 +207,7 @@ class RosWorker(QThread):
 
             joint_msg.velocities = [
                 -get_axis("LEFT_STICK_X") * self.joy_scale,
-                get_axis("LEFT_STICK_Y") * self.joy_scale,
+                -get_axis("LEFT_STICK_Y") * self.joy_scale,
                 get_axis("RIGHT_STICK_Y") * self.joy_scale,
                 -get_axis("RIGHT_STICK_X") * self.joy_scale,
                 get_axis("D_PAD_Y") * self.joy_scale,
@@ -221,6 +235,7 @@ class RosWorker(QThread):
             self.joint_state_signal.emit(current_vals)
         except Exception: pass
 
+    # --- Periodic ---
     def periodic_tf_lookup(self):
         try:
             t = self.tf_buffer_.lookup_transform(
@@ -228,6 +243,70 @@ class RosWorker(QThread):
             p = t.transform.translation; r = t.transform.rotation
             self.ee_pose_signal.emit(p.x, p.y, p.z, r.x, r.y, r.z, r.w)
         except Exception: pass
+
+    # --- TRACKING LOGIC (THE SERVO LOOP) ---
+    def tracking_loop(self):
+        # DEBUG: Check if we even enter the loop
+        if not self.tracking_enabled:
+            return
+        if self.latest_target_pose is None:
+            print("Tracking active, but NO target pose received yet.") # DEBUG
+            return
+
+        try:
+            # 1. Get Transform from Robot Base to Target Pose 
+            # Check the frame_id of the incoming message
+            target_frame = self.latest_target_pose.header.frame_id
+            
+            # Use a slightly longer timeout for robust debugging
+            timeout = rclpy.duration.Duration(seconds=0.1)
+            
+            if not self.tf_buffer_.can_transform(self.base_frame, target_frame, rclpy.time.Time(), timeout):
+                print(f"TF Error: Cannot transform from '{target_frame}' to '{self.base_frame}'")
+                return
+
+            target_in_base = self.tf_buffer_.transform(self.latest_target_pose, self.base_frame, timeout)
+            
+            # 2. Get Current EE Pose in Base Frame
+            ee_tf = self.tf_buffer_.lookup_transform(self.base_frame, self.ee_frame, rclpy.time.Time())
+            
+            # 3. Calculate Error Vector (Target - Current)
+            err_x = target_in_base.pose.position.x - ee_tf.transform.translation.x
+            err_y = target_in_base.pose.position.y - ee_tf.transform.translation.y
+            err_z = target_in_base.pose.position.z - ee_tf.transform.translation.z
+            
+            linear_error = math.sqrt(err_x**2 + err_y**2 + err_z**2)
+            self.tracking_error_signal.emit(linear_error * 1000.0) # mm
+
+            # 4. Proportional Control
+            Kp = 7.0
+            max_vel = 1.0
+
+            vx = err_x * Kp
+            vy = err_y * Kp
+            vz = err_z * Kp
+
+            # Clamp velocities
+            v_mag = math.sqrt(vx**2 + vy**2 + vz**2)
+            if v_mag > max_vel:
+                scale = max_vel / v_mag
+                vx *= scale; vy *= scale; vz *= scale
+
+            # 5. Publish Twist
+            twist = TwistStamped()
+            twist.header.stamp = self.node.get_clock().now().to_msg()
+            twist.header.frame_id = self.base_frame
+            twist.twist.linear.x = vx
+            twist.twist.linear.y = vy
+            twist.twist.linear.z = vz
+            
+            self.jog_twist_pub_.publish(twist)
+            # print(f"Publishing twist: {vx:.2f}, {vy:.2f}, {vz:.2f}") # Uncomment to verify publishing
+
+        except Exception as e:
+            print(f"CRITICAL TRACKING ERROR: {e}") # <--- THIS IS THE MOST IMPORTANT LINE
+            import traceback
+            traceback.print_exc()
 
     # --- Actions ---
     def call_service(self, action_name):
@@ -320,6 +399,7 @@ class MainWindow(QMainWindow):
         self.worker.servo_status_signal.connect(self.update_servo_status)
         self.worker.joy_signal.connect(self.update_joy_visuals)
         self.worker.joy_meta_signal.connect(self.update_joy_meta)
+        self.worker.tracking_error_signal.connect(self.update_tracking_error) # NEW
         
         self.joint_limits = [(-180, 180), (-135, 135), (-150, 150), (-180, 180), (-147, 147), (-180, 180)]
         self.vel_sliders_ui = []
@@ -340,6 +420,8 @@ class MainWindow(QMainWindow):
         self.joy_watchdog.setInterval(1000)
         self.joy_watchdog.timeout.connect(self.on_joy_disconnect)
 
+        self.lbl_track_error = None
+        
         self.setup_ui()
 
     def setup_ui(self):
@@ -369,6 +451,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.create_joint_goal_tab(), "Joint Goal")
         self.tabs.addTab(self.create_jogging_tab(), "Jogging")
         self.tabs.addTab(self.create_joystick_tab(), "Joystick")
+        self.tabs.addTab(self.create_tracking_tab(), "Tracking")
         self.tabs.addTab(self.create_tf_tab(), "Set Origin")
         
         middle_layout.addWidget(self.tabs, stretch=1)
@@ -384,26 +467,96 @@ class MainWindow(QMainWindow):
         log_group.setLayout(log_layout)
         main_layout.addWidget(log_group)
 
-    # --- TAB LOGIC ---
-    @Slot(int)
-    def on_tab_changed(self, index):
-        SERVO_MODES = [2, 3] # Jogging Buttons or Joystick
-        JOYSTICK_TAB = 3
+    # --- CARTESIAN GOAL TAB ---
+    def create_cartesian_goal_tab(self):
+        w = QWidget(); l = QVBoxLayout(w)
+        self.frame_group = QButtonGroup(self)
+        self.rb_local = QRadioButton("Local Frame"); self.rb_local.setChecked(True)
+        self.rb_global = QRadioButton("Global Frame")
+        self.frame_group.addButton(self.rb_local, 0); self.frame_group.addButton(self.rb_global, 1)
+        rl = QHBoxLayout(); rl.addWidget(self.rb_local); rl.addWidget(self.rb_global)
+        l.addLayout(rl)
+        self.inputs = {}
+        g = QGridLayout()
+        lbs = ["X", "Y", "Z", "Qx", "Qy", "Qz", "Qw"]
+        defs = ["0.50", "0.40", "0.30", "0.00", "1.00", "0.00", "0.00"]
+        for i, (lb, v) in enumerate(zip(lbs, defs)):
+            g.addWidget(QLabel(lb+":"), i, 0)
+            self.inputs[lb] = QLineEdit(v)
+            g.addWidget(self.inputs[lb], i, 1)
+        l.addLayout(g)
+        v_w, v_s = self.create_velocity_control(); self.vel_sliders_ui.append(v_s)
+        l.addWidget(v_w)
+        btn = QPushButton("PUBLISH CARTESIAN GOAL"); btn.setMinimumHeight(40); btn.clicked.connect(self.on_publish_cart)
+        l.addWidget(btn); l.addStretch()
+        return w
 
-        # 1. Servo Management
-        if index in SERVO_MODES:
-            if not self.servo_active_flag:
-                self.worker.call_service('start_servo')
-                self.servo_active_flag = True
-                self.update_result_log(True, "Switching to Servo Mode...")
-        else:
-            if self.servo_active_flag:
-                self.worker.call_service('stop_servo')
-                self.servo_active_flag = False
-                self.update_result_log(True, "Stopping Servo Mode...")
+    # --- JOINT GOAL TAB ---
+    def create_joint_goal_tab(self):
+        w = QWidget(); l = QVBoxLayout(w)
+        self.joint_sliders = []
+        for i in range(6):
+            hl = QHBoxLayout(); hl.addWidget(QLabel(f"J{i+1}"))
+            mn, mx = self.joint_limits[i]
+            s = QSlider(Qt.Horizontal); s.setRange(mn, mx); s.setValue(0)
+            lbl = QLabel("0°"); lbl.setFixedWidth(40)
+            s.valueChanged.connect(lambda val, lb=lbl: lb.setText(f"{val}°"))
+            hl.addWidget(s); hl.addWidget(lbl)
+            self.joint_sliders.append(s); l.addLayout(hl)
+        v_w, v_s = self.create_velocity_control(); self.vel_sliders_ui.append(v_s)
+        l.addWidget(v_w)
+        btn = QPushButton("PUBLISH JOINT GOAL"); btn.setMinimumHeight(40); btn.clicked.connect(self.on_publish_joints)
+        l.addWidget(btn); l.addStretch()
+        return w
 
-        # 2. Enable/Disable Joystick Publishing Logic
-        self.worker.joystick_enabled = (index == JOYSTICK_TAB)
+    # --- JOGGING TAB ---
+    def create_jogging_tab(self):
+        w = QWidget(); l = QVBoxLayout(w)
+        v_w, v_s = self.create_velocity_control(); self.vel_sliders_ui.append(v_s)
+        l.addWidget(v_w)
+
+        # Cartesian jog with Frame Selection
+        gb_c = QGroupBox("Cartesian Jog"); vl_c = QVBoxLayout(gb_c)
+
+        # Frame Selection
+        self.jog_frame_btn_group = QButtonGroup(self)
+        r_base = QRadioButton("Base Frame"); r_base.setChecked(True)
+        r_ee = QRadioButton("Tool Frame")
+        self.jog_frame_btn_group.addButton(r_base, 0)
+        self.jog_frame_btn_group.addButton(r_ee, 1)
+
+        frame_lay = QHBoxLayout()
+        frame_lay.addWidget(QLabel("Frame:"))
+        frame_lay.addWidget(r_base)
+        frame_lay.addWidget(r_ee)
+        vl_c.addLayout(frame_lay)
+
+        # Button Grid
+        gl_c = QGridLayout()
+        axes = ["X", "Y", "Z", "Rx", "Ry", "Rz"]
+        for i, ax in enumerate(axes):
+            btn_n = QPushButton(f"{ax} -"); btn_p = QPushButton(f"{ax} +")
+            # Connect
+            btn_n.pressed.connect(lambda i=i: self.start_jog('cart', i, -1.0))
+            btn_n.released.connect(self.stop_jog)
+            btn_p.pressed.connect(lambda i=i: self.start_jog('cart', i, 1.0))
+            btn_p.released.connect(self.stop_jog)
+            gl_c.addWidget(QLabel(ax), i, 0); gl_c.addWidget(btn_n, i, 1); gl_c.addWidget(btn_p, i, 2)
+        vl_c.addLayout(gl_c)
+        l.addWidget(gb_c)
+
+        # Joint Jog
+        gb_j = QGroupBox("Joint Jog"); gl_j = QGridLayout()
+        for i in range(6):
+            btn_n = QPushButton(f"J{i+1} -"); btn_p = QPushButton(f"J{i+1} +")
+            btn_n.pressed.connect(lambda i=i: self.start_jog('joint', i, -1.0))
+            btn_n.released.connect(self.stop_jog)
+            btn_p.pressed.connect(lambda i=i: self.start_jog('joint', i, 1.0))
+            btn_p.released.connect(self.stop_jog)
+            gl_j.addWidget(QLabel(f"J{i+1}"), i, 0); gl_j.addWidget(btn_n, i, 1); gl_j.addWidget(btn_p, i, 2)
+        gb_j.setLayout(gl_j); l.addWidget(gb_j)
+        l.addStretch()
+        return w
 
     # --- JOYSTICK TAB ---
     def create_joystick_tab(self):
@@ -487,142 +640,32 @@ class MainWindow(QMainWindow):
         l.addStretch()
         return w
 
-    @Slot(list, list)
-    def update_joy_visuals(self, axes, buttons):
-        self.lbl_joy_connection.setText("CONNECTED")
-        self.lbl_joy_connection.setStyleSheet("background-color: #90EE90; color: black; padding: 5px; font-weight: bold;")
-        self.joy_watchdog.start(1000)
-
-        # Map Axes (Assuming standard mapping)
-        def to_pct(val): return int(val * 100)
-        # Sticks
-        if len(axes) > AXIS['LEFT_STICK_Y']:
-            self.ui_joy_L_x.setValue(to_pct(axes[AXIS['LEFT_STICK_X']]))
-            self.ui_joy_L_y.setValue(to_pct(axes[AXIS['LEFT_STICK_Y']]))
-        if len(axes) > AXIS['RIGHT_STICK_Y']:
-            self.ui_joy_R_x.setValue(to_pct(axes[AXIS['RIGHT_STICK_X']]))
-            self.ui_joy_R_y.setValue(to_pct(axes[AXIS['RIGHT_STICK_Y']]))
-        # Triggers (Convert -1..1 to 0..100 roughly)
-        if len(axes) > AXIS['RIGHT_TRIGGER']:
-            # Triggers often sit at 1.0 (unpressed) to -1.0 (pressed) or 0 to -1. Depends on driver.
-            # Assuming standard ROS joy: 1.0 (unpressed) -> -1.0 (pressed). 
-            # Let's just show absolute val or inverted.
-            # Simple visual: just show the raw val mapping to bar
-            self.ui_joy_L_trig.setValue(abs(to_pct(axes[AXIS['LEFT_TRIGGER']]))) 
-            self.ui_joy_R_trig.setValue(abs(to_pct(axes[AXIS['RIGHT_TRIGGER']])))
-
-        # Map Buttons
-        for name, idx in BUTTON.items():
-            if name in self.ui_joy_btns and idx < len(buttons):
-                self.ui_joy_btns[name].setChecked(bool(buttons[idx]))
-
-    @Slot(str, str, float)
-    def update_joy_meta(self, mode, frame, scale):
-        self.lbl_joy_mode.setText(f"Mode: {mode}")
-        if frame == "elfin_base_link":
-            frame_text = "Base"
-        elif frame == "elfin_end_link":
-            frame_text = "Tool"
-        self.lbl_joy_frame.setText(f"Frame: {frame_text}")
-        self.joy_scale_bar.setValue(int(scale * 100))
-
-    @Slot()
-    def on_joy_disconnect(self):
-        self.lbl_joy_connection.setText("NO SIGNAL / DISCONNECTED")
-        self.lbl_joy_connection.setStyleSheet("background-color: #FFB6C1; color: black; padding: 5px; font-weight: bold;")
-        # Zero out bars
-        self.ui_joy_L_x.setValue(0); self.ui_joy_L_y.setValue(0)
-        self.ui_joy_R_x.setValue(0); self.ui_joy_R_y.setValue(0)
-
-    # --- EXISTING TABS ---
-    def create_cartesian_goal_tab(self):
+    # --- POSE TRACKING TAB ---
+    def create_tracking_tab(self):
         w = QWidget(); l = QVBoxLayout(w)
-        self.frame_group = QButtonGroup(self)
-        self.rb_local = QRadioButton("Local Frame"); self.rb_local.setChecked(True)
-        self.rb_global = QRadioButton("Global Frame")
-        self.frame_group.addButton(self.rb_local, 0); self.frame_group.addButton(self.rb_global, 1)
-        rl = QHBoxLayout(); rl.addWidget(self.rb_local); rl.addWidget(self.rb_global)
-        l.addLayout(rl)
-        self.inputs = {}
-        g = QGridLayout()
-        lbs = ["X", "Y", "Z", "Qx", "Qy", "Qz", "Qw"]
-        defs = ["0.50", "0.40", "0.30", "0.00", "1.00", "0.00", "0.00"]
-        for i, (lb, v) in enumerate(zip(lbs, defs)):
-            g.addWidget(QLabel(lb+":"), i, 0)
-            self.inputs[lb] = QLineEdit(v)
-            g.addWidget(self.inputs[lb], i, 1)
-        l.addLayout(g)
-        v_w, v_s = self.create_velocity_control(); self.vel_sliders_ui.append(v_s)
-        l.addWidget(v_w)
-        btn = QPushButton("PUBLISH CARTESIAN GOAL"); btn.setMinimumHeight(40); btn.clicked.connect(self.on_publish_cart)
-        l.addWidget(btn); l.addStretch()
-        return w
+        l.addWidget(QLabel("<h2>Visual Servoing / Point Tracking</h2>"))
+        l.addWidget(QLabel("Tracks <b>/target_pose</b> streamed from Slicer via IGTL."))
+        l.addSpacing(20)
 
-    def create_joint_goal_tab(self):
-        w = QWidget(); l = QVBoxLayout(w)
-        self.joint_sliders = []
-        for i in range(6):
-            hl = QHBoxLayout(); hl.addWidget(QLabel(f"J{i+1}"))
-            mn, mx = self.joint_limits[i]
-            s = QSlider(Qt.Horizontal); s.setRange(mn, mx); s.setValue(0)
-            lbl = QLabel("0°"); lbl.setFixedWidth(40)
-            s.valueChanged.connect(lambda val, lb=lbl: lb.setText(f"{val}°"))
-            hl.addWidget(s); hl.addWidget(lbl)
-            self.joint_sliders.append(s); l.addLayout(hl)
-        v_w, v_s = self.create_velocity_control(); self.vel_sliders_ui.append(v_s)
-        l.addWidget(v_w)
-        btn = QPushButton("PUBLISH JOINT GOAL"); btn.setMinimumHeight(40); btn.clicked.connect(self.on_publish_joints)
-        l.addWidget(btn); l.addStretch()
-        return w
+        # Status
+        status_box = QHBoxLayout()
+        status_box.addWidget(QLabel("Tracking Error:"))
+        self.lbl_track_error = QLabel("0.0 mm")
+        self.lbl_track_error.setStyleSheet("font-size: 24px; font-weight: bold; color: red;")
+        status_box.addWidget(self.lbl_track_error)
+        l.addLayout(status_box)
+        
+        # Indicator Bar
+        self.bar_track_error = QProgressBar()
+        self.bar_track_error.setRange(0, 500) # 0 to 50cm range
+        self.bar_track_error.setTextVisible(False)
+        self.bar_track_error.setStyleSheet("QProgressBar::chunk { background-color: #ff5555; }")
+        l.addWidget(self.bar_track_error)
 
-    def create_jogging_tab(self):
-        w = QWidget(); l = QVBoxLayout(w)
-        v_w, v_s = self.create_velocity_control(); self.vel_sliders_ui.append(v_s)
-        l.addWidget(v_w)
-
-        # Cartesian jog with Frame Selection
-        gb_c = QGroupBox("Cartesian Jog"); vl_c = QVBoxLayout(gb_c)
-
-        # Frame Selection
-        self.jog_frame_btn_group = QButtonGroup(self)
-        r_base = QRadioButton("Base Frame"); r_base.setChecked(True)
-        r_ee = QRadioButton("Tool Frame")
-        self.jog_frame_btn_group.addButton(r_base, 0)
-        self.jog_frame_btn_group.addButton(r_ee, 1)
-
-        frame_lay = QHBoxLayout()
-        frame_lay.addWidget(QLabel("Frame:"))
-        frame_lay.addWidget(r_base)
-        frame_lay.addWidget(r_ee)
-        vl_c.addLayout(frame_lay)
-
-        # Button Grid
-        gl_c = QGridLayout()
-        axes = ["X", "Y", "Z", "Rx", "Ry", "Rz"]
-        for i, ax in enumerate(axes):
-            btn_n = QPushButton(f"{ax} -"); btn_p = QPushButton(f"{ax} +")
-            # Connect
-            btn_n.pressed.connect(lambda i=i: self.start_jog('cart', i, -1.0))
-            btn_n.released.connect(self.stop_jog)
-            btn_p.pressed.connect(lambda i=i: self.start_jog('cart', i, 1.0))
-            btn_p.released.connect(self.stop_jog)
-            gl_c.addWidget(QLabel(ax), i, 0); gl_c.addWidget(btn_n, i, 1); gl_c.addWidget(btn_p, i, 2)
-        vl_c.addLayout(gl_c)
-        l.addWidget(gb_c)
-
-        # Joint Jog
-        gb_j = QGroupBox("Joint Jog"); gl_j = QGridLayout()
-        for i in range(6):
-            btn_n = QPushButton(f"J{i+1} -"); btn_p = QPushButton(f"J{i+1} +")
-            btn_n.pressed.connect(lambda i=i: self.start_jog('joint', i, -1.0))
-            btn_n.released.connect(self.stop_jog)
-            btn_p.pressed.connect(lambda i=i: self.start_jog('joint', i, 1.0))
-            btn_p.released.connect(self.stop_jog)
-            gl_j.addWidget(QLabel(f"J{i+1}"), i, 0); gl_j.addWidget(btn_n, i, 1); gl_j.addWidget(btn_p, i, 2)
-        gb_j.setLayout(gl_j); l.addWidget(gb_j)
         l.addStretch()
         return w
-
+    
+    # --- SET ORIGIN TAB ---
     def create_tf_tab(self):
         w = QWidget(); l = QVBoxLayout(w)
         self.tf_inputs = {}
@@ -639,6 +682,7 @@ class MainWindow(QMainWindow):
         l.addWidget(btn); l.addStretch()
         return w
 
+    # --- MONITOR PANEL ---
     def create_monitor_panel(self):
         w = QWidget(); l = QVBoxLayout(w); l.setContentsMargins(0,0,0,0)
         gb_s = QGroupBox("Robot Status"); gl_s = QGridLayout()
@@ -677,6 +721,8 @@ class MainWindow(QMainWindow):
         l.addLayout(hl)
         return w
 
+    # --- HELPERS ---
+    # Velocity Slider
     def create_velocity_control(self):
         c = QWidget(); h = QHBoxLayout(c); h.setContentsMargins(0, 5, 0, 5)
         s = QSlider(Qt.Horizontal); s.setRange(1, 100); s.setValue(40)
@@ -737,6 +783,29 @@ class MainWindow(QMainWindow):
         except: return
         self.worker.publish_static_tf(vals[:3], vals[3:])
 
+    # --- TAB LOGIC ---
+    @Slot(int)
+    def on_tab_changed(self, index):
+        SERVO_MODES = [2, 3, 4] # Jogging Buttons or Joystick
+        TRACKING_TAB = 4
+        JOYSTICK_TAB = 3
+
+        # 1. Servo Management
+        if index in SERVO_MODES:
+            if not self.servo_active_flag:
+                self.worker.call_service('start_servo')
+                self.servo_active_flag = True
+                self.update_result_log(True, "Switching to Servo Mode...")
+        else:
+            if self.servo_active_flag:
+                self.worker.call_service('stop_servo')
+                self.servo_active_flag = False
+                self.update_result_log(True, "Stopping Servo Mode...")
+
+        # 2. Enable/Disable Joystick Publishing Logic
+        self.worker.joystick_enabled = (index == JOYSTICK_TAB)
+        self.worker.tracking_enabled = (index == TRACKING_TAB)
+
     # --- UPDATES ---
     @Slot(float, float, float, float, float, float, float)
     def update_ee_display(self, x, y, z, qx, qy, qz, qw):
@@ -770,6 +839,70 @@ class MainWindow(QMainWindow):
         elif code in [1, 3]: self.lbl_moveit_status.setStyleSheet("background-color: #FFD700; color: black;")
         else: self.lbl_moveit_status.setStyleSheet("background-color: #FF4500; color: white")
 
+    @Slot(list, list)
+    def update_joy_visuals(self, axes, buttons):
+        self.lbl_joy_connection.setText("CONNECTED")
+        self.lbl_joy_connection.setStyleSheet("background-color: #90EE90; color: black; padding: 5px; font-weight: bold;")
+        self.joy_watchdog.start(1000)
+
+        # Map Axes (Assuming standard mapping)
+        def to_pct(val): return int(val * 100)
+        # Sticks
+        if len(axes) > AXIS['LEFT_STICK_Y']:
+            self.ui_joy_L_x.setValue(to_pct(axes[AXIS['LEFT_STICK_X']]))
+            self.ui_joy_L_y.setValue(to_pct(axes[AXIS['LEFT_STICK_Y']]))
+        if len(axes) > AXIS['RIGHT_STICK_Y']:
+            self.ui_joy_R_x.setValue(to_pct(axes[AXIS['RIGHT_STICK_X']]))
+            self.ui_joy_R_y.setValue(to_pct(axes[AXIS['RIGHT_STICK_Y']]))
+        # Triggers (Convert -1..1 to 0..100 roughly)
+        if len(axes) > AXIS['RIGHT_TRIGGER']:
+            # Triggers often sit at 1.0 (unpressed) to -1.0 (pressed) or 0 to -1. Depends on driver.
+            # Assuming standard ROS joy: 1.0 (unpressed) -> -1.0 (pressed). 
+            # Let's just show absolute val or inverted.
+            # Simple visual: just show the raw val mapping to bar
+            self.ui_joy_L_trig.setValue(abs(to_pct(axes[AXIS['LEFT_TRIGGER']]))) 
+            self.ui_joy_R_trig.setValue(abs(to_pct(axes[AXIS['RIGHT_TRIGGER']])))
+
+        # Map Buttons
+        for name, idx in BUTTON.items():
+            if name in self.ui_joy_btns and idx < len(buttons):
+                self.ui_joy_btns[name].setChecked(bool(buttons[idx]))
+
+    @Slot(str, str, float)
+    def update_joy_meta(self, mode, frame, scale):
+        self.lbl_joy_mode.setText(f"Mode: {mode}")
+        if frame == "elfin_base_link":
+            frame_text = "Base"
+        elif frame == "elfin_end_link":
+            frame_text = "Tool"
+        else:
+            frame_text = frame
+        self.lbl_joy_frame.setText(f"Frame: {frame_text}")
+        self.joy_scale_bar.setValue(int(scale * 100))
+
+    @Slot()
+    def on_joy_disconnect(self):
+        self.lbl_joy_connection.setText("NO SIGNAL / DISCONNECTED")
+        self.lbl_joy_connection.setStyleSheet("background-color: #FFB6C1; color: black; padding: 5px; font-weight: bold;")
+        # Zero out bars
+        self.ui_joy_L_x.setValue(0); self.ui_joy_L_y.setValue(0)
+        self.ui_joy_R_x.setValue(0); self.ui_joy_R_y.setValue(0)
+
+    @Slot(float)
+    def update_tracking_error(self, err_mm):
+        self.lbl_track_error.setText(f"{err_mm:.1f} mm")
+        self.bar_track_error.setValue(int(err_mm))
+        
+        # Color coding logic
+        if err_mm < 5.0:
+            self.lbl_track_error.setStyleSheet("font-size: 24px; font-weight: bold; color: green;")
+            self.bar_track_error.setStyleSheet("QProgressBar::chunk { background-color: #55ff55; }")
+        elif err_mm < 50.0:
+            self.lbl_track_error.setStyleSheet("font-size: 24px; font-weight: bold; color: orange;")
+            self.bar_track_error.setStyleSheet("QProgressBar::chunk { background-color: #ffaa00; }")
+        else:
+            self.lbl_track_error.setStyleSheet("font-size: 24px; font-weight: bold; color: red;")
+            self.bar_track_error.setStyleSheet("QProgressBar::chunk { background-color: #ff5555; }")
     def closeEvent(self, event):
         self.worker.quit(); event.accept()
 
