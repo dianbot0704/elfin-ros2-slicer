@@ -10,7 +10,24 @@ def generate_launch_description():
         get_package_share_directory('elfin_planner'),
     )
 
+    joy_node = Node(
+        package='joy',
+        executable='joy_node',
+        name='joy_node',
+        parameters=[{
+            'dev': '/dev/input/js0',
+            'deadzone': 0.1,
+            'autorepeat_rate': 20.0,
+        }],
+        # This keeps the node alive/retrying if joystick is missing
+        respawn=True,
+        respawn_delay=0.5,
+        output='screen'
+    )    
+
     return LaunchDescription([
+        joy_node,
+        
         Node(
             package='elfin_planner',
             executable='elfin_gui.py',
