@@ -872,8 +872,8 @@ class MainWindow(QMainWindow):
 
     @Slot(bool)
     def update_servo_state(self, e):
-        self.lbl_servo_state.setText("ENABLED" if e else "DISABLED")
-        self.lbl_servo_state.setStyleSheet(f"background-color: {'#90EE90' if e else '#FFB6C1'}; font-weight: bold;")
+        self.lbl_servo.setText("ENABLED" if e else "DISABLED")
+        self.lbl_servo.setStyleSheet(f"background-color: {'#90EE90' if e else '#FFB6C1'}; font-weight: bold;")
 
     @Slot(bool)
     def update_fault_state(self, f):
