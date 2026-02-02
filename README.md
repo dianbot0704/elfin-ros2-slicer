@@ -40,12 +40,13 @@ This project requires a working installation of ROS 2 (Humble Hawksbill) and sta
     sudo apt-get install build-essential libgtk-3-dev
     sudo pip3 install wxpython
     sudo pip3 install transforms3d
+    sudo pip3 install PySide6
     ```
-    Install or upgrade MoveIt!
+    Install CycloneDDS for ROS2 middleware
     ```
-    sudo apt-get update
-    sudo apt-get install ros-humble-moveit
+    sudo apt-get install ros-humble-rmw-cyclonedds-cpp
     ```
+    Build MoveIt! from source as shown in the official website: [here] (https://moveit.ai/install-moveit2/source/)
 
 ## Setup and Installation
 
@@ -60,7 +61,7 @@ Follow these steps to set up the workspace and build all packages.
 2. Navigate to the root directory and Clone the Repository 
     ```
     cd spine_robot_surgery
-    git clone git@github.com:dianbot0704/intraop-plan-extension.git
+    git clone git@github.com:dianbot0704/elfin-ros2-slicer.git
     ```  
 
 3. Resolve Dependencies
@@ -91,23 +92,29 @@ Follow these steps to set up the workspace and build all packages.
     ```
     After finish build the slicer_ros2_module package, build all the remain packages.
     ```
-    colcon build --symlink-install
+    colcon build --packages-skip slicer_ros2_module spine_robot_launch --symlink-install
+    colcon build --packages-select spine_robot_launch
     ```
     For the future builds, just use `colcon build --symlink-install` 
 
-## Usage
+5. Add this line below to the ~/.bashrc or ~/.zhrc to use Cyclone DDS as the middleware by default
+    ```
+    export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+    ```
+
+## Usage with Gazebo Simulation
 
 ### Launch Gazebo, RViz, and Planner GUI
-Source the ros2 workspace and 
+Source the ros2 workspace and run the launcher
 ```
 cd ~/spine_robot_surgery/spine_robot_surgery_ws
 source install/setup.zsh
-ros2 launch spine_robot_launch simple_gui.launch.py
+ros2 launch spine_robot_launch elfin_gui.launch.py
 ```
 It will bring up the robot model in RViz, Gazebo, and open the simple GUI window for controlling robot end-effector.
 ![Gazebo Simulation](assets/Gazebo%20Simulation.png)
 ![RViz Visualization](assets/RViz%20Visualization.png)
-![GUI Planner](assets/GUI%20Planner.png)
+![GUI Planner](assets/Elfin%20GUI%20Planner.png)
 
 ### Load Robot Model to 3D Slicer
 The robot model can be loaded into 3D Slicer only if we have launched the RViz and Gazebo simulation.
@@ -123,6 +130,30 @@ cd ~/Slicer-SuperBuild-Debug/Slicer-build
 It will open the 3D Slicer application. Load the ROS2 Module inside the 3D Slicer. Now, you can load robot by simply click the button '+ Add new robot' and 'Load robot'.
 ![Slicer Module Finder](assets/Slicer%20Module%20Finder.png)
 ![Slicer Robot Visualization](assets/Slicer%20Robot%20Visualization.png)
+
+## Usage with Real Hardware
+Bring up the hardware of Elfin. Before bringing up the hardware, you should setup Linux with PREEMPT_RT properly. There is a tutorial. There are two versions of elfin EtherCAT slaves. Please bring up the hardware accordingly.
+
+```
+sudo chrt 10 bash
+ros2 launch elfin10_l_ros2_moveit2 elfin10_l_moveit.launch.py
+```
+Start up RViz with a configuration including the MoveIt! Motion Planning plugin:
+```
+sudo su
+ros2 launch elfin10_l_ros2_moveit2 elfin10_l_moveit_rviz.launch.py
+```
+Start up elfin basic api:
+```
+sudo su
+ros2 launch elfin10_l_ros2_moveit2 elfin10_l_basic_api.launch.py
+```
+Start up "Elfin Control Panel" interface:
+```
+sudo su
+ros2 launch elfin_planner elfin_gui.launch.py
+```
+
 
 ## Package Breakdown
 
