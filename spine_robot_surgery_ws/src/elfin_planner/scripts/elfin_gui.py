@@ -378,6 +378,17 @@ class RosWorker(QThread):
         msg.velocities = [value]
         self.jog_joint_pub_.publish(msg)
 
+    def publish_zero_twist(self, frame_id=None):
+        # Publish a zero TwistStamped to immediately stop Cartesian velocity commands
+        try:
+            msg = TwistStamped()
+            msg.header.stamp = self.node.get_clock().now().to_msg()
+            msg.header.frame_id = frame_id if frame_id is not None else self.base_frame
+            # twist defaults to zero
+            self.jog_twist_pub_.publish(msg)
+        except Exception:
+            pass
+
 # ---------------------------------------------------------
 # 2. THE GUI (Main Thread)
 # ---------------------------------------------------------
@@ -426,6 +437,8 @@ class MainWindow(QMainWindow):
         self.bar_err_y = None
         self.bar_err_z = None
         self.lbl_track_error = None
+        self.btn_start_track = None
+        self.btn_stop_track = None
         
         self.setup_ui()
 
@@ -695,8 +708,19 @@ class MainWindow(QMainWindow):
         lbl_vel = QLabel("0.4"); lbl_vel.setFixedWidth(30)
         s_vel.valueChanged.connect(lambda v: self.update_tuning(s_kp.value(), v, lbl_kp, lbl_vel))
         l_tune.addWidget(s_vel); l_tune.addWidget(lbl_vel)
-
         g_tune.setLayout(l_tune); l.addWidget(g_tune)
+
+        # Start/Stop Tracking Buttons
+        btn_row = QHBoxLayout()
+        self.btn_start_track = QPushButton("START TRACKING")
+        self.btn_start_track.setStyleSheet("background-color: #63E363; font-weight: bold; padding: 8px;")
+        self.btn_stop_track = QPushButton("STOP TRACKING")
+        self.btn_stop_track.setStyleSheet("background-color: #FC657C; font-weight: bold; padding: 8px;")
+        self.btn_stop_track.setEnabled(False)
+        self.btn_start_track.clicked.connect(self.start_tracking)
+        self.btn_stop_track.clicked.connect(self.stop_tracking)
+        btn_row.addStretch(); btn_row.addWidget(self.btn_start_track); btn_row.addWidget(self.btn_stop_track); btn_row.addStretch()
+        l.addLayout(btn_row)
         l.addStretch()
         return w
     
@@ -832,6 +856,26 @@ class MainWindow(QMainWindow):
         except: return
         self.worker.publish_static_tf(vals[:3], vals[3:])
 
+    # --- TRACKING CONTROL ACTIONS ---
+    def start_tracking(self):
+        self.worker.tracking_enabled = True
+        self.btn_start_track.setEnabled(False)
+        self.btn_stop_track.setEnabled(True)
+        self.lbl_track_status.setText("TRACKING (STARTED)")
+        self.lbl_track_status.setStyleSheet("background-color: #FFAA00; color: black; font-weight: bold; font-size: 20px; padding: 15px; border-radius: 5px;")
+
+    def stop_tracking(self):
+        self.worker.tracking_enabled = False
+        # Publish zero velocities to ensure the robot stops
+        try:
+            self.worker.publish_zero_twist()
+        except Exception:
+            pass
+        self.btn_start_track.setEnabled(True)
+        self.btn_stop_track.setEnabled(False)
+        self.lbl_track_status.setText("STOPPED")
+        self.lbl_track_status.setStyleSheet("background-color: gray; color: white; font-weight: bold; font-size: 20px; padding: 15px; border-radius: 5px;")
+
     # --- TAB LOGIC ---
     @Slot(int)
     def on_tab_changed(self, index):
@@ -853,7 +897,8 @@ class MainWindow(QMainWindow):
 
         # 2. Enable/Disable Joystick Publishing Logic
         self.worker.joystick_enabled = (index == JOYSTICK_TAB)
-        self.worker.tracking_enabled = (index == TRACKING_TAB)
+        # NOTE: Do NOT auto-enable tracking when switching to the Tracking tab.
+        # Tracking will be started/stopped explicitly by the user via the UI buttons.
 
     # --- UPDATES ---
     @Slot(float, float, float, float, float, float, float)
